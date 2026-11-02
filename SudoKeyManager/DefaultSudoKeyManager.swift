@@ -353,6 +353,9 @@ final public class DefaultSudoKeyManager {
         
         let secItemClasses = [Constants.secClassGenericPassword, Constants.secClassKey]
         var searchDictionary: [String: AnyObject] = [Constants.secReturnAttributes: true as AnyObject, Constants.secMatchLimit: Constants.secMatchLimitAll as AnyObject, Constants.secAttrSynchronizable: Constants.secAttrSynchronizableAny as AnyObject]
+        // Skip items that need passcode or biometric authentication rather than prompting the user.
+        // This key manager never adds access control to its own items, so skipped items are never ours.
+        searchDictionary[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUISkip
         for secItemClass in secItemClasses {
             searchDictionary[Constants.secClass] = secItemClass as AnyObject?
             
