@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+import CommonCrypto
 import Foundation
 import Gzip
 import ASN1Swift
@@ -513,9 +514,10 @@ extension SecureKeyArchiveImpl: SecureKeyArchive {
                     
                     // Random IV is not necessary for secure archives but JS SDK uses it so we need to
                     // be consistent for interop. The use of non default IV also makes V3 secure archive
-                    // not compatible with AES-GCM.
+                    // not compatible with AES-GCM, so it's always encrypted with AES-CBC here rather than
+                    // with the key manager, whose symmetric encryption may be AES-GCM.
                     let random = try self.keyManager.createRandomData(Constants.ivSize)
-                    encryptedData = try self.keyManager.encryptWithSymmetricKey(key, data: data, iv: random)
+                    encryptedData = try AESCBC.encrypt(data, key: key, iv: random)
                     self.archiveDictionary[.iv] = random.base64EncodedString() as AnyObject
                 } else {
                     encryptedData = try self.keyManager.encryptWithSymmetricKey(key, data: data)
@@ -587,7 +589,8 @@ extension SecureKeyArchiveImpl: SecureKeyArchive {
                 // be consistent for interop. The use of non default IV also makes V3 secure archive
                 // not compatible with AES-GCM.
                 if let ivStr = self.archiveDictionary[.iv] as? String, let iv = Data(base64Encoded: ivStr) {
-                    keysData = try self.keyManager.decryptWithSymmetricKey(key, data: keysData, iv: iv)
+                    // An archive with an IV is always AES-CBC encrypted. See `archive(_:iv:)`.
+                    keysData = try AESCBC.decrypt(keysData, key: key, iv: iv)
                 } else {
                     keysData = try self.keyManager.decryptWithSymmetricKey(key, data: keysData)
                 }
@@ -669,3 +672,50 @@ extension SecureKeyArchiveImpl: SecureKeyArchive {
     
 }
    
+
+/// AES-CBC with PKCS#7 padding, the cipher of V3 secure key archives on every platform.
+///
+/// `DefaultSudoKeyManager`'s symmetric encryption is AES-GCM, which can't use the archive's 16-byte IV, so the
+/// archive doesn't use the key manager for this.
+private enum AESCBC {
+
+    static func encrypt(_ data: Data, key: Data, iv: Data) throws -> Data {
+        try crypt(CCOperation(kCCEncrypt), data: data, key: key, iv: iv)
+    }
+
+    static func decrypt(_ data: Data, key: Data, iv: Data) throws -> Data {
+        try crypt(CCOperation(kCCDecrypt), data: data, key: key, iv: iv)
+    }
+
+    private static func crypt(_ operation: CCOperation, data: Data, key: Data, iv: Data) throws -> Data {
+        guard iv.count == kCCBlockSizeAES128 else {
+            throw SudoKeyManagerError.invalidInitializationVector
+        }
+        let bufferSize = data.count + kCCBlockSizeAES128
+        var buffer = [UInt8](repeating: 0, count: bufferSize)
+        var movedBytes = 0
+        let status = key.withUnsafeBytes { keyBytes in
+            iv.withUnsafeBytes { ivBytes in
+                data.withUnsafeBytes { dataBytes in
+                    CCCrypt(
+                        operation,
+                        CCAlgorithm(kCCAlgorithmAES),
+                        CCOptions(kCCOptionPKCS7Padding),
+                        keyBytes.baseAddress,
+                        key.count,
+                        ivBytes.baseAddress,
+                        dataBytes.baseAddress,
+                        data.count,
+                        &buffer,
+                        bufferSize,
+                        &movedBytes
+                    )
+                }
+            }
+        }
+        guard status == Int32(kCCSuccess) else {
+            throw SudoKeyManagerError.unhandledUnderlyingSecAPIError(code: status)
+        }
+        return Data(buffer.prefix(movedBytes))
+    }
+}

@@ -1164,6 +1164,67 @@ class SecureKeyArchiveTests: XCTestCase {
         }
     }
     
+    func testKeyArchiveV3WithDefaultKeyManager() throws {
+        // DefaultSudoKeyManager's symmetric encryption is AES-GCM, which can't use the V3 secure archive's 16-byte
+        // IV, so the archive must encrypt and decrypt with AES-CBC itself.
+        try self.keyManager.generateSymmetricKey("dummy_key_id")
+        try self.keyManager.generateKeyPair("dummy_key_id")
+        let symmetricKey = try XCTUnwrap(self.keyManager.getSymmetricKey("dummy_key_id"))
+        let privateKey = try XCTUnwrap(self.keyManager.getPrivateKey("dummy_key_id"))
+
+        let archive = SecureKeyArchiveImpl(keyManager: self.keyManager, zip: true)
+        try archive.loadKeys()
+        let archiveData = try archive.archive("passw0rd")
+
+        let newArchive = try XCTUnwrap(SecureKeyArchiveImpl(archiveData: archiveData, keyManager: self.keyManager, zip: true))
+        try newArchive.unarchive("passw0rd")
+        XCTAssertEqual(SecureKeyArchiveType.secure, newArchive.type)
+        XCTAssertEqual(3, newArchive.version)
+        try self.keyManager.removeAllKeys()
+        try newArchive.saveKeys()
+
+        XCTAssertEqual(symmetricKey, try self.keyManager.getSymmetricKey("dummy_key_id"))
+        XCTAssertEqual(privateKey, try self.keyManager.getPrivateKey("dummy_key_id"))
+    }
+
+    func testKeyArchiveV3WithDefaultKeyManagerWrongPassword() throws {
+        try self.keyManager.generateKeyPair("dummy_key_id")
+        let archive = SecureKeyArchiveImpl(keyManager: self.keyManager, zip: true)
+        try archive.loadKeys()
+        let archiveData = try archive.archive("passw0rd")
+
+        let newArchive = try XCTUnwrap(SecureKeyArchiveImpl(archiveData: archiveData, keyManager: self.keyManager, zip: true))
+        XCTAssertThrowsError(try newArchive.unarchive("wrong password")) { error in
+            XCTAssertEqual(error as? SecureKeyArchiveError, .fatalError)
+        }
+    }
+
+    func testKeyArchiveV3InteropBetweenDefaultAndLegacyKeyManagers() throws {
+        // Legacy writes V3 secure archives with AES-CBC, as the JS and Android SDKs do, so each key manager must
+        // read the other's.
+        let legacyKeyManager: SudoKeyManager = LegacySudoKeyManager(serviceName: "com.sudoplatform.appservicename", keyTag: "com.sudoplatform", namespace: "myapp")
+        try legacyKeyManager.generateSymmetricKey("legacy_key_id")
+        let legacySymmetricKey = try XCTUnwrap(legacyKeyManager.getSymmetricKey("legacy_key_id"))
+        let legacyArchive = SecureKeyArchiveImpl(keyManager: legacyKeyManager, zip: true)
+        try legacyArchive.loadKeys()
+        let legacyArchiveData = try legacyArchive.archive("passw0rd")
+
+        let readByDefault = try XCTUnwrap(SecureKeyArchiveImpl(archiveData: legacyArchiveData, keyManager: self.keyManager, zip: true))
+        try readByDefault.unarchive("passw0rd")
+        XCTAssertEqual(legacySymmetricKey, readByDefault.getKeyData("legacy_key_id", type: .symmetricKey))
+
+        try legacyKeyManager.removeAllKeys()
+        try self.keyManager.generateSymmetricKey("default_key_id")
+        let defaultSymmetricKey = try XCTUnwrap(self.keyManager.getSymmetricKey("default_key_id"))
+        let defaultArchive = SecureKeyArchiveImpl(keyManager: self.keyManager, zip: true)
+        try defaultArchive.loadKeys()
+        let defaultArchiveData = try defaultArchive.archive("passw0rd")
+
+        let readByLegacy = try XCTUnwrap(SecureKeyArchiveImpl(archiveData: defaultArchiveData, keyManager: legacyKeyManager, zip: true))
+        try readByLegacy.unarchive("passw0rd")
+        XCTAssertEqual(defaultSymmetricKey, readByLegacy.getKeyData("default_key_id", type: .symmetricKey))
+    }
+
     func testV3SecureKeyArchiveInterop() {
         // V3 insecure key archive from another platform. Don't update it since the point of this is
         // to check that we have not broken backward compatibility (with existing key backups) and
